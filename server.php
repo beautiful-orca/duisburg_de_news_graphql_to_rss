@@ -67,6 +67,12 @@ const CACHE_TTL_FEED    = 3300;    // 55 minutes
 const CACHE_TTL_SEARCH  = 3300;    // 55 minutes
 const CACHE_TTL_ARTICLE = 86400;  // 24 hours
 
+// Article bodies are fetched over a bounded queue so one rebuild never opens
+// a connection per hit: 25 GraphQL results used to mean 25 simultaneous
+// connections to duisburg.de, times every category a poller refreshes.
+const ARTICLE_FETCH_CONCURRENCY = 8;
+const ARTICLE_FETCH_BUDGET      = 45; // seconds for the whole article phase
+
 $noCache = isset($_GET['no-cache']) && $_GET['no-cache'] == '1';
 
 function ensureCacheDir(): void {
@@ -119,12 +125,32 @@ function cacheGetWithAge(string $key, int $ttl): ?array {
 function cacheSet(string $key, $value): void {
     ensureCacheDir();
     $file = cacheFilePath($key);
-    $tmp = $file . '.' . getmypid() . '.tmp';
-    if (@file_put_contents($tmp, json_encode($value)) !== false) {
-        @rename($tmp, $file); // avoids readers seeing a half-written file
-    } else {
-        @unlink($tmp);
+
+    // Encode before touching the file system: a value that cannot be encoded
+    // must not replace a good entry with a broken one.
+    $json = json_encode($value);
+    if ($json === false) {
+        logEvent('WARN', sprintf('cache: %s is not JSON-encodable: %s', $key, json_last_error_msg()));
+        return;
     }
+
+    $tmp = $file . '.' . getmypid() . '.tmp';
+    $written = @file_put_contents($tmp, $json);
+
+    // A short write (full disk, quota) renamed into place would be served as
+    // a truncated feed for the whole TTL, so compare the byte count first.
+    if ($written !== strlen($json)) {
+        @unlink($tmp);
+        logEvent('WARN', sprintf(
+            'cache: short write for %s (%s of %d bytes), kept previous entry',
+            $key,
+            var_export($written, true),
+            strlen($json)
+        ));
+        return;
+    }
+
+    @rename($tmp, $file); // avoids readers seeing a half-written file
 }
 
 function cacheKey(string $prefix, string $input): string {
@@ -197,25 +223,52 @@ function logEvent(string $level, string $message): void {
     @file_put_contents($file, $line, FILE_APPEND | LOCK_EX);
 }
 
+/**
+ * Drop characters that XML 1.0 does not allow at all.
+ *
+ * htmlspecialchars() escapes markup but passes C0 controls straight through,
+ * and a single stray 0x08 turns the assembled feed into unparsable XML — one
+ * bad byte in one headline would take the whole response down. Valid UTF-8 is
+ * required for the /u pattern, so call this on already-escaped text.
+ */
+function stripInvalidXmlChars(string $text): string {
+    $stripped = preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/u', '', $text);
+    return $stripped ?? $text;
+}
+
 function cleanText(string $text): string {
-    // Fix common encoding issues (fallback for UTF-8 misinterpretation)
-    static $search = null, $replace = null;
-    if ($search === null) {
-        $search  = ['Ã¤', 'Ã¶', 'Ã¼', 'Ã', 'Ã©', 'Ã¨', 'Ã', 'lÃ¤', 'lÃ¶', 'lÃ¼', 'LÃ¤', 'LÃ¶', 'LÃ¼', 'Ã¶', 'Ã¼', 'Ã¤'];
-        $replace = ['ä', 'ö', 'ü', 'Á', 'é', 'è', 'À', 'lä', 'lö', 'lü', 'Lä', 'Lö', 'Lü', 'ö', 'ü', 'ä'];
+    // Fix common encoding issues (fallback for UTF-8 misinterpretation).
+    // strtr() prefers the longest matching key, so `Ã¤` is replaced as a whole
+    // and the single `Ã` rule cannot eat the first byte of a longer sequence —
+    // with str_replace() the order of the map decided the result.
+    static $map = null;
+    if ($map === null) {
+        $map = [
+            'lÃ¤' => 'lä', 'lÃ¶' => 'lö', 'lÃ¼' => 'lü',
+            'LÃ¤' => 'Lä', 'LÃ¶' => 'Lö', 'LÃ¼' => 'Lü',
+            'Ã¤'  => 'ä',  'Ã¶'  => 'ö',  'Ã¼'  => 'ü',
+            'Ã©'  => 'é',  'Ã¨'  => 'è',  'Ã'   => 'À',
+        ];
     }
-    $text = str_replace($search, $replace, $text);
-    return htmlspecialchars($text, ENT_XML1);
+    $text = strtr($text, $map);
+
+    // ENT_SUBSTITUTE: without it htmlspecialchars() returns '' for a string
+    // that is not valid UTF-8, silently deleting the value instead of
+    // replacing only the broken bytes.
+    $escaped = htmlspecialchars($text, ENT_XML1 | ENT_SUBSTITUTE, 'UTF-8');
+
+    return stripInvalidXmlChars($escaped);
 }
 
 function cleanHref(string $href): string {
-    // Decode URL-encoded characters and fix obfuscated emails
-    $href = urldecode($href);
+    // The obfuscated marks are percent-encoded in the page markup, so they
+    // have to be mapped before urldecode() turns them into plain UTF-8 bytes —
+    // afterwards those keys can never match.
     $href = strtr($href, [
         '%E2%9A%B9' => '@',
         '%E2%97%A6' => '.',
     ]);
-    return $href;
+    return urldecode($href);
 }
 
 function processParagraph(DOMXPath $xpath, DOMNode $p): string {
@@ -237,7 +290,7 @@ function processParagraph(DOMXPath $xpath, DOMNode $p): string {
             if ($text !== '') {
                 $result .= sprintf(
                     '<a href="%s">%s</a> ',
-                    htmlspecialchars(cleanHref($href), ENT_XML1),
+                    htmlspecialchars(cleanHref($href), ENT_XML1 | ENT_SUBSTITUTE),
                     cleanText($text)
                 );
                 $hasContent = true;
@@ -250,12 +303,18 @@ function processParagraph(DOMXPath $xpath, DOMNode $p): string {
 
 /**
  * Build a curl handle with shared sane defaults (gzip transfer, timeouts, UA).
+ *
+ * @throws RuntimeException when the handle cannot be created at all
  */
 function newCurlHandle(string $url, array $extraOpts = []) {
     $ch = curl_init($url);
+    if ($ch === false) {
+        throw new RuntimeException('curl_init() failed for ' . $url);
+    }
     curl_setopt_array($ch, $extraOpts + [
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_FOLLOWLOCATION => true,
+        CURLOPT_MAXREDIRS      => 5, // a redirect loop fails fast instead of burning the timeout
         CURLOPT_ENCODING       => '', // accept & auto-decode gzip/deflate/br
         CURLOPT_TIMEOUT        => 10,
         CURLOPT_CONNECTTIMEOUT => 5,
@@ -336,9 +395,47 @@ function fetchGraphQL(array $config, bool $noCache): array {
     }
 
     $results = $data['data']['search']['results'] ?? [];
-    cacheSet($key, $results);
+    if (!is_array($results)) {
+        $results = [];
+    }
+
+    // Never cache an empty result set. "No results" is far more often a
+    // GraphQL hiccup than an empty category, and cached it would look like
+    // "no news" to every reader for the whole TTL. The caller fails the build
+    // instead and the previously cached feed keeps being served.
+    if ($results !== []) {
+        cacheSet($key, $results);
+    } else {
+        logEvent('WARN', 'graphql: empty result set, not cached');
+    }
 
     return $results;
+}
+
+/**
+ * Convert a document to UTF-8 with the given source charset.
+ * Returns null when the conversion is not usable, so callers can fall back.
+ */
+function convertToUtf8(string $html, string $charset): ?string {
+    try {
+        if (function_exists('mb_convert_encoding')) {
+            $converted = @mb_convert_encoding($html, 'UTF-8', $charset);
+        } else {
+            $converted = @iconv($charset, 'UTF-8//TRANSLIT', $html);
+            if ($converted === false) {
+                // Windows-1252 leaves 0x81/0x8D/0x8F/0x90/0x9D undefined, which
+                // makes iconv bail out entirely. Dropping those bytes still
+                // beats handing invalid UTF-8 to the XML assembly.
+                $converted = @iconv($charset, 'UTF-8//IGNORE', $html);
+            }
+        }
+    } catch (Throwable $e) {
+        // mbstring throws on an unknown encoding name, which the remote
+        // document can declare.
+        return null;
+    }
+
+    return is_string($converted) && $converted !== '' ? $converted : null;
 }
 
 /**
@@ -347,25 +444,39 @@ function fetchGraphQL(array $config, bool $noCache): array {
  * Deliberately does not require mbstring: the php:cli-alpine image ships
  * without it, and a hard dependency there silently produced empty article
  * bodies. Valid UTF-8 (what duisburg.de serves) is passed through untouched;
- * anything else is converted with iconv, falling back to Latin-1.
+ * anything else is converted with iconv.
+ *
+ * The fallback charset is Windows-1252, not ISO-8859-1: German CMS text uses
+ * „ “ – — € from the 0x80–0x9F block, which ISO-8859-1 maps to C1 control
+ * characters. Those are illegal in XML and would poison the feed later on.
  */
 function toUtf8(string $html): string {
     if (preg_match('//u', $html) === 1) {
         return $html;
     }
 
-    $charset = 'ISO-8859-1';
+    $charset = 'Windows-1252';
     if (preg_match('/<meta[^>]+charset=["\']?([\w-]+)/i', $html, $m) === 1) {
-        $charset = strtoupper($m[1]);
+        $declared = strtoupper($m[1]);
+        // We only end up in this branch because the document is *not* valid
+        // UTF-8, so a declared UTF-8 label is simply wrong — don't follow it.
+        if ($declared !== 'UTF-8' && $declared !== 'UTF8') {
+            // A Latin-1 label means Windows-1252 in practice (that is what
+            // browsers assume): identical below 0x80, but the 0x80–0x9F block
+            // carries typographic punctuation instead of C1 controls.
+            $charset = in_array($declared, ['ISO-8859-1', 'ISO8859-1', 'ISO88591', 'LATIN1'], true)
+                ? 'Windows-1252'
+                : $declared;
+        }
     }
 
-    if (function_exists('mb_convert_encoding')) {
-        $converted = @mb_convert_encoding($html, 'UTF-8', $charset);
-    } else {
-        $converted = @iconv($charset, 'UTF-8//TRANSLIT', $html);
+    $converted = convertToUtf8($html, $charset);
+    if ($converted === null && $charset !== 'Windows-1252') {
+        // Unknown or unusable label: the safe default still beats invalid UTF-8.
+        $converted = convertToUtf8($html, 'Windows-1252');
     }
 
-    return is_string($converted) && $converted !== '' ? $converted : $html;
+    return $converted ?? $html;
 }
 
 /**
@@ -375,7 +486,10 @@ function extractArticleContent(string $html): string {
     $html = toUtf8($html);
 
     $dom = new DOMDocument();
-    @$dom->loadHTML($html, LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD);
+    // The encoding declaration pins libxml to UTF-8. Without it loadHTML()
+    // re-decodes the string according to the document's own <meta charset>,
+    // which undoes exactly the conversion toUtf8() just made.
+    @$dom->loadHTML('<?xml encoding="UTF-8">' . $html, LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD);
     $xpath = new DOMXPath($dom);
 
     $content = '';
@@ -399,7 +513,7 @@ function extractArticleContent(string $html): string {
             $text = $textNode ? trim($textNode->nodeValue) : 'Link';
             $content .= sprintf(
                 '<p><a href="%s">%s</a></p>',
-                htmlspecialchars($href, ENT_XML1),
+                htmlspecialchars($href, ENT_XML1 | ENT_SUBSTITUTE),
                 cleanText($text)
             );
         }
@@ -426,8 +540,8 @@ function isCmsErrorPage(string $html): bool {
 /**
  * Fetch article bodies for multiple URLs concurrently using curl_multi.
  * Returns [url => content]. Cache hits are resolved without any network
- * call; only cache misses go out over the wire, and they all fetch in
- * parallel instead of one-by-one.
+ * call; cache misses go out over the wire with at most
+ * ARTICLE_FETCH_CONCURRENCY transfers in flight at a time.
  *
  * @return array<string,string>
  */
@@ -455,37 +569,93 @@ function fetchArticlesContent(array $urls, bool $noCache): array {
     }
 
     $mh = curl_multi_init();
-    $handles = []; // url => curl handle
+    // Bound the connection pool as well, not just the live transfers: curl
+    // would otherwise keep a socket per URL open for the rest of the request.
+    curl_multi_setopt($mh, CURLMOPT_MAXCONNECTS, ARTICLE_FETCH_CONCURRENCY);
 
-    foreach ($toFetch as $url => $key) {
-        $ch = newCurlHandle($url);
-        $handles[$url] = $ch;
-        curl_multi_add_handle($mh, $ch);
-    }
+    $pending = $toFetch; // url => cache key, not started yet
+    $active = [];        // spl_object_id => ['ch' => handle, 'url' => url]
+    $done = [];          // finished transfers: ['ch', 'url', 'result']
+    $deadline = microtime(true) + ARTICLE_FETCH_BUDGET;
 
-    // Drive all requests concurrently
-    $running = null;
-    do {
-        $status = curl_multi_exec($mh, $running);
+    // Refill freed slots. Queueing instead of adding every handle at once
+    // keeps a rebuild at ARTICLE_FETCH_CONCURRENCY connections to the CMS
+    // rather than one per hit.
+    $fillSlots = function () use (&$pending, &$active, $mh): void {
+        while (count($active) < ARTICLE_FETCH_CONCURRENCY && $pending !== []) {
+            $url = array_key_first($pending);
+            unset($pending[$url]);
+            $ch = newCurlHandle($url);
+            curl_multi_add_handle($mh, $ch);
+            $active[spl_object_id($ch)] = ['ch' => $ch, 'url' => $url];
+        }
+    };
+
+    $fillSlots();
+    while ($active !== []) {
+        do {
+            $status = curl_multi_exec($mh, $running);
+        } while ($status === CURLM_CALL_MULTI_PERFORM);
+
+        // Transport failures are not visible through curl_error() on a multi
+        // handle — they only surface together with the completion, so the
+        // result is recorded as each transfer finishes.
+        while (($info = curl_multi_info_read($mh)) !== false) {
+            $id = spl_object_id($info['handle']);
+            if (!isset($active[$id])) {
+                continue;
+            }
+            $done[] = [
+                'ch'     => $active[$id]['ch'],
+                'url'    => $active[$id]['url'],
+                'result' => $info['result'],
+            ];
+            unset($active[$id]);
+        }
+
+        $fillSlots();
+
+        if ($active === []) {
+            break;
+        }
+        if ($status !== CURLM_OK) {
+            logEvent('WARN', 'article fetch: curl_multi_exec failed: ' . curl_multi_strerror($status));
+            break;
+        }
+        // Hard cap on the whole phase: without it a transfer that never
+        // finishes keeps this loop alive for as long as the request lives.
+        if (microtime(true) >= $deadline) {
+            logEvent('WARN', sprintf(
+                'article fetch: %d second budget exhausted with %d transfer(s) in flight',
+                ARTICLE_FETCH_BUDGET,
+                count($active)
+            ));
+            break;
+        }
         if ($running) {
-            curl_multi_select($mh, 1.0);
-        }
-    } while ($running && $status === CURLM_OK);
-
-    // Transport failures are not visible through curl_error() on a multi
-    // handle — they only surface here, keyed by handle.
-    $transportErrors = []; // spl_object_id => message
-    while (($info = curl_multi_info_read($mh)) !== false) {
-        if ($info['result'] !== CURLE_OK) {
-            $transportErrors[spl_object_id($info['handle'])] = curl_strerror($info['result']);
+            // select() returns -1 when there is nothing to wait on; sleeping
+            // briefly keeps that case from spinning the CPU until the deadline.
+            if (curl_multi_select($mh, 1.0) === -1) {
+                usleep(10000);
+            }
         }
     }
 
-    foreach ($handles as $url => $ch) {
+    // Anything still in flight (budget or multi error) counts as failed.
+    foreach ($active as $entry) {
+        $done[] = ['ch' => $entry['ch'], 'url' => $entry['url'], 'result' => CURLE_OPERATION_TIMEDOUT];
+    }
+
+    foreach ($done as $transfer) {
+        $ch = $transfer['ch'];
+        $url = $transfer['url'];
         $key = $toFetch[$url];
         $html = curl_multi_getcontent($ch);
         $code = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-        $error = $transportErrors[spl_object_id($ch)] ?? curl_error($ch);
+        $error = $transfer['result'] !== CURLE_OK ? curl_strerror($transfer['result']) : curl_error($ch);
+
+        curl_multi_remove_handle($mh, $ch);
+        curl_close($ch);
 
         // Everything that must not be treated as an article body, in the
         // order the evidence becomes available.
@@ -532,9 +702,6 @@ function fetchArticlesContent(array $urls, bool $noCache): array {
                 $results[$url] = $stale['content'] ?? '';
             }
         }
-
-        curl_multi_remove_handle($mh, $ch);
-        curl_close($ch);
     }
 
     curl_multi_close($mh);
@@ -543,9 +710,11 @@ function fetchArticlesContent(array $urls, bool $noCache): array {
 }
 
 function toAtom(string $category, array $results, array $articleContentByUrl): string {
-    $now = date('c');
+    $nowTs = time();
+    $now = date('c', $nowTs);
     $feedUrl = BASE_URL . '/news/news-kategorieseiten/' . $category;
     $label = ucfirst($category);
+    $feedUrlXml = htmlspecialchars($feedUrl, ENT_XML1 | ENT_SUBSTITUTE);
 
     $entries = '';
     foreach ($results as $r) {
@@ -558,13 +727,23 @@ function toAtom(string $category, array $results, array $articleContentByUrl): s
                 : BASE_URL . $t['link']['url'])
             : $feedUrl;
 
-        $date = isset($t['date']) ? date('c', strtotime($t['date'])) : $now;
-        $title = htmlspecialchars($t['headline'], ENT_XML1);
-        $urlXml = htmlspecialchars($url, ENT_XML1);
+        // strtotime() returns false for a date it cannot parse, and feeding
+        // that to date() dated the entry 1970 — readers sort that to the
+        // bottom or hide it. An unknown date is better served as "now".
+        $dateTs = $nowTs;
+        if (isset($t['date'])) {
+            $parsed = strtotime((string) $t['date']);
+            if ($parsed !== false) {
+                $dateTs = $parsed;
+            }
+        }
+        $date = date('c', $dateTs);
+        $title = cleanText((string) $t['headline']);
+        $urlXml = htmlspecialchars(stripInvalidXmlChars($url), ENT_XML1 | ENT_SUBSTITUTE);
 
         $summary = $articleContentByUrl[$url] ?? '';
         if ($summary === '') {
-            $summary = htmlspecialchars($t['text'] ?? '', ENT_XML1);
+            $summary = cleanText((string) ($t['text'] ?? ''));
         }
 
         $entries .= "  <entry>\n"
@@ -575,8 +754,6 @@ function toAtom(string $category, array $results, array $articleContentByUrl): s
             . "    <content type=\"xhtml\"><div xmlns=\"http://www.w3.org/1999/xhtml\">{$summary}</div></content>\n"
             . "  </entry>\n";
     }
-
-    $feedUrlXml = htmlspecialchars($feedUrl, ENT_XML1);
 
     return <<<XML
 <?xml version="1.0" encoding="UTF-8"?>
@@ -591,16 +768,30 @@ XML;
 
 function sendFeed(string $atom, int $mtime): void {
     $etag = '"' . sha1($atom) . '"';
+    $lastModified = gmdate('D, d M Y H:i:s', $mtime) . ' GMT';
 
     header('Content-Type: application/atom+xml; charset=utf-8');
     header('Cache-Control: public, max-age=' . CACHE_TTL_FEED);
-    header('Last-Modified: ' . gmdate('D, d M Y H:i:s', $mtime) . ' GMT');
+    header('Last-Modified: ' . $lastModified);
     header('ETag: ' . $etag);
 
-    // Honor conditional GETs so a poller that already has the current
-    // feed gets a cheap 304 instead of the full body.
-    $ifNoneMatch = $_SERVER['HTTP_IF_NONE_MATCH'] ?? '';
-    if ($ifNoneMatch !== '' && trim($ifNoneMatch) === $etag) {
+    // Honor conditional GETs so a poller that already has the current feed
+    // gets a cheap 304 instead of the full body. If-None-Match wins when both
+    // headers are present (RFC 9110 §13.1.3); a client that only sends
+    // If-Modified-Since must still get a 304, otherwise it re-downloads the
+    // whole feed on every cycle.
+    $ifNoneMatch = trim($_SERVER['HTTP_IF_NONE_MATCH'] ?? '');
+    $ifModifiedSince = $_SERVER['HTTP_IF_MODIFIED_SINCE'] ?? '';
+
+    $notModified = false;
+    if ($ifNoneMatch !== '') {
+        $notModified = $ifNoneMatch === $etag;
+    } elseif ($ifModifiedSince !== '') {
+        $since = strtotime($ifModifiedSince);
+        $notModified = $since !== false && $mtime <= $since;
+    }
+
+    if ($notModified) {
         http_response_code(304);
         return;
     }
@@ -686,6 +877,18 @@ try {
     $articleContentByUrl = fetchArticlesContent($urls, $noCache);
 
     $atom = toAtom($category, $results, $articleContentByUrl);
+    $entryCount = substr_count($atom, '<entry>');
+
+    // A zero-entry feed is indistinguishable from "the city published nothing"
+    // to a reader, and it would pass the XML check below and be cached for the
+    // full TTL. Treat an empty build as a failure: the previous feed stays in
+    // place and the catch block serves it.
+    if ($entryCount === 0) {
+        throw new RuntimeException(sprintf(
+            'feed build produced no entries (search results: %d)',
+            count($results)
+        ));
+    }
 
     // Sanity-check the XML we just built before caching/serving it, so a
     // parsing bug surfaces as a clear 500 instead of a broken feed download.
@@ -700,6 +903,15 @@ try {
         throw new RuntimeException('Generated feed is not valid XML: ' . trim($firstError));
     }
 
+    // Well-formed is not the same as correct: a document that parses but has
+    // the wrong root element is not a feed a reader can use.
+    if ($checkDom->documentElement->nodeName !== 'feed') {
+        throw new RuntimeException(sprintf(
+            'Generated feed has root element <%s>, expected <feed>',
+            $checkDom->documentElement->nodeName
+        ));
+    }
+
     cacheSet($feedKey, ['atom' => $atom]);
 
     // One line per successful rebuild, so the log also answers "is content
@@ -707,7 +919,7 @@ try {
     logEvent('INFO', sprintf(
         'feed rebuilt: category=%s entries=%d urls=%d bodies=%d',
         $category,
-        substr_count($atom, '<entry>'),
+        $entryCount,
         count($urls),
         count(array_filter($articleContentByUrl))
     ));
@@ -723,5 +935,22 @@ try {
         get_class($e),
         $e->getMessage()
     ));
+
+    // A failed rebuild says nothing about the feed already on disk. Serve that
+    // instead of a 500: an expired feed is still a feed, and the alternative
+    // shows readers an error where content used to be. `no-cache=1` is a
+    // debugging request and still gets the error.
+    $stale = $noCache ? null : cacheGetWithAge($feedKey, PHP_INT_MAX);
+    if ($stale !== null && isset($stale['value']['atom'])) {
+        logEvent('WARN', sprintf(
+            'served expired feed for category=%s (%d minutes old)',
+            $category,
+            (int) ((time() - $stale['mtime']) / 60)
+        ));
+        ob_end_clean();
+        sendFeed($stale['value']['atom'], $stale['mtime']);
+        exit;
+    }
+
     sendPlainTextError(500, 'Error: ' . $e->getMessage());
 }

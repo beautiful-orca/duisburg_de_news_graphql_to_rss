@@ -9,9 +9,10 @@
 - **GraphQL to RSS**: Fetches news articles from [duisburg.de GraphQL API](https://www.duisburg.de/api/graphql/) and converts them into **Atom RSS feeds**.
 - **Category Support**: Pre-configured for sub-categories like `stadtentwicklung`, `stadtverwaltung`, `verkehr`, and `umwelt`.
 - **Caching**: Multi-tier caching (feed, search, and article) to minimize API calls and improve performance.
-- **Concurrent Fetching**: Uses `curl_multi` to fetch article bodies in parallel.
+- **Concurrent Fetching**: Uses `curl_multi` to fetch article bodies in parallel, at most 8 at a time (`ARTICLE_FETCH_CONCURRENCY`) and with a hard time budget per rebuild, so one rebuild never opens a connection per hit.
 - **FreshRSS Compatible**: Designed to work seamlessly with [FreshRSS](https://freshrss.org/) or any other RSS reader.
-- **Error Handling**: Graceful fallbacks to stale cache and HTTP 304 support for conditional requests.
+- **Never Serves an Empty Feed**: An empty search result is not cached and a zero-entry build is treated as a failure — an API hiccup keeps the last good feed in place instead of looking like "no news".
+- **Error Handling**: Graceful fallbacks to stale cache (search results, article bodies and the whole feed), plus HTTP 304 for `If-None-Match` and `If-Modified-Since`.
 
 ---
 
@@ -103,7 +104,11 @@ The project uses a **file-based cache** in the system temp directory (`/tmp/duis
 | Article    | 24 hours   | Individual article bodies     |
 
 
-- **Bypass Cache**: Add `?no-cache=1` to the URL.
+- **Bypass Cache**: Add `?no-cache=1` to the URL. This also disables the expired-feed fallback, so a broken rebuild reports the real error instead of a stale feed.
+
+Entries are only written when they are complete: an empty GraphQL result is not
+cached at all, and a build that ends up with zero entries is rejected before it
+can be stored.
 
 ---
 
@@ -128,12 +133,24 @@ source markup changed). The log rotates itself at 1 MiB per file and keeps three
 rotations (`adapter.log.1` … `adapter.log.3`); the oldest is dropped. Tune with
 `LOG_MAX_BYTES` / `LOG_KEEP`.
 
+Three lines matter when the feed stops updating:
+
+```
+WARN served expired feed for category=stadtentwicklung (317 minutes old)
+WARN graphql: empty result set, not cached
+WARN article fetch: 45 second budget exhausted with 6 transfer(s) in flight
+```
+
+The first says a rebuild failed and readers are getting the last good feed; the
+second and third name the cause. `cache: short write …` and `cache: … is not
+JSON-encodable` mean the cache refused to overwrite a good entry.
+
 ---
 
 ## 🛠️ How It Works
 
 1. **GraphQL Query**: Fetches articles from the Duisburg API using a predefined query.
-2. **Article Fetching**: Concurrently fetches full article content for each URL.
+2. **Article Fetching**: Fetches full article content for each URL, eight at a time through a bounded `curl_multi` queue.
 3. **XML Assembly**: Converts the data into a valid **Atom RSS feed**.
 4. **Caching**: Stores results at multiple levels to reduce API load and improve speed.
 5. **Output**: Serves the feed with proper HTTP headers (ETag, Last-Modified, Cache-Control).
@@ -169,3 +186,5 @@ An example `compose.yaml` is provided for Docker deployment. Update it to includ
 | **Missing categories** | Add the category to `CATEGORY_CONFIG` in `server.php`.              |
 | **XML parsing errors** | Ensure `cleanText()` and `cleanHref()` handle all edge cases.       |
 | **cURL errors**        | Check PHP error logs and network connectivity to `duisburg.de`.     |
+| **500 "feed build produced no entries"** | The GraphQL API returned nothing. Readers keep getting the last cached feed while this lasts; check the log and retry. |
+| **Feed shows only old entries** | Look for `served expired feed` in the log: rebuilds are failing, and the expired feed is being served on purpose. |
