@@ -288,10 +288,37 @@ function fetchGraphQL(array $config, bool $noCache): array {
 }
 
 /**
+ * Normalize a fetched document to UTF-8.
+ *
+ * Deliberately does not require mbstring: the php:cli-alpine image ships
+ * without it, and a hard dependency there silently produced empty article
+ * bodies. Valid UTF-8 (what duisburg.de serves) is passed through untouched;
+ * anything else is converted with iconv, falling back to Latin-1.
+ */
+function toUtf8(string $html): string {
+    if (preg_match('//u', $html) === 1) {
+        return $html;
+    }
+
+    $charset = 'ISO-8859-1';
+    if (preg_match('/<meta[^>]+charset=["\']?([\w-]+)/i', $html, $m) === 1) {
+        $charset = strtoupper($m[1]);
+    }
+
+    if (function_exists('mb_convert_encoding')) {
+        $converted = @mb_convert_encoding($html, 'UTF-8', $charset);
+    } else {
+        $converted = @iconv($charset, 'UTF-8//TRANSLIT', $html);
+    }
+
+    return is_string($converted) && $converted !== '' ? $converted : $html;
+}
+
+/**
  * Extract article body HTML from a fetched HTML document.
  */
 function extractArticleContent(string $html): string {
-    $html = mb_convert_encoding($html, 'UTF-8', mb_detect_encoding($html, 'UTF-8, ISO-8859-1', true) ?: 'UTF-8');
+    $html = toUtf8($html);
 
     $dom = new DOMDocument();
     @$dom->loadHTML($html, LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD);
@@ -344,8 +371,10 @@ function fetchArticlesContent(array $urls, bool $noCache): array {
         $key = cacheKey('article', $url);
         if (!$noCache) {
             $cached = cacheGet($key, CACHE_TTL_ARTICLE);
-            if ($cached !== null) {
-                $results[$url] = $cached['content'] ?? '';
+            // An empty body is never useful, so treat it as a miss and retry
+            // instead of serving it for the rest of the 24h article TTL.
+            if ($cached !== null && ($cached['content'] ?? '') !== '') {
+                $results[$url] = $cached['content'];
                 continue;
             }
         }
@@ -387,7 +416,9 @@ function fetchArticlesContent(array $urls, bool $noCache): array {
         } else {
             try {
                 $content = extractArticleContent($html);
-                cacheSet($key, ['content' => $content]);
+                if ($content !== '') {
+                    cacheSet($key, ['content' => $content]);
+                }
                 $results[$url] = $content;
             } catch (Throwable $e) {
                 $stale = cacheGet($key, PHP_INT_MAX);
