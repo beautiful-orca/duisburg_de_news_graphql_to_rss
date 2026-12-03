@@ -62,7 +62,11 @@ const GQL_QUERY = 'query Search($searchInput: SearchInput!) {
 //              cached individually).
 //   - ARTICLE: individual article bodies, which change far less often
 //              than the list of headlines.
-define('CACHE_DIR', sys_get_temp_dir() . '/duisburg_pressemeldungen_kategorien_cache');
+//
+// The directory defaults to the system temp dir but can be overridden with
+// the ADAPTER_CACHE_DIR env var — point it at a mounted volume in a container
+// so the cache survives container restarts.
+define('CACHE_DIR', getenv('ADAPTER_CACHE_DIR') ?: sys_get_temp_dir() . '/duisburg_pressemeldungen_kategorien_cache');
 const CACHE_TTL_FEED    = 3300;    // 55 minutes
 const CACHE_TTL_SEARCH  = 3300;    // 55 minutes
 const CACHE_TTL_ARTICLE = 86400;  // 24 hours
@@ -175,6 +179,47 @@ function cacheCleanup(int $maxAge): void {
     }
 }
 
+// ---- Rebuild locking ----
+// One rebuild per category at a time. With more than one PHP worker (FPM, or
+// php -S with PHP_CLI_SERVER_WORKERS) two pollers can miss the feed cache
+// simultaneously; without a lock each would fire a full GraphQL + article
+// fetch storm at the CMS. flock() is used because the kernel releases it when
+// the process dies — a crashed rebuild cannot leave a stale lock behind the
+// way a pid file would. Lock files use a .lock suffix so cacheCleanup()'s
+// *.json glob ignores them.
+
+/**
+ * @return resource|false|null the lock handle, false on IO error (proceed
+ *                              without locking), null when another process
+ *                              holds the lock
+ */
+function acquireRebuildLock(string $category, bool $nonBlocking) {
+    ensureCacheDir();
+    $dir = CACHE_DIR . '/locks';
+    if (!is_dir($dir)) {
+        @mkdir($dir, 0775, true);
+    }
+    $fh = @fopen($dir . '/' . sha1($category) . '.lock', 'c');
+    if ($fh === false) {
+        logEvent('WARN', 'lock: cannot open lock file for category=' . $category . ', proceeding without lock');
+        return false;
+    }
+    $ok = flock($fh, $nonBlocking ? LOCK_EX | LOCK_NB : LOCK_EX);
+    if (!$ok) {
+        fclose($fh);
+        return null;
+    }
+    return $fh;
+}
+
+/** @param resource|false|null $fh */
+function releaseRebuildLock($fh): void {
+    if (is_resource($fh)) {
+        flock($fh, LOCK_UN);
+        fclose($fh);
+    }
+}
+
 // ---- Logging ----
 // Diagnostics go to a file next to the cache, size-rotated so it can run
 // unattended: once the active file reaches LOG_MAX_BYTES it becomes .1, the
@@ -236,21 +281,67 @@ function stripInvalidXmlChars(string $text): string {
     return $stripped ?? $text;
 }
 
-function cleanText(string $text): string {
-    // Fix common encoding issues (fallback for UTF-8 misinterpretation).
-    // strtr() prefers the longest matching key, so `Ã¤` is replaced as a whole
-    // and the single `Ã` rule cannot eat the first byte of a longer sequence —
-    // with str_replace() the order of the map decided the result.
-    static $map = null;
-    if ($map === null) {
-        $map = [
-            'lÃ¤' => 'lä', 'lÃ¶' => 'lö', 'lÃ¼' => 'lü',
-            'LÃ¤' => 'Lä', 'LÃ¶' => 'Lö', 'LÃ¼' => 'Lü',
-            'Ã¤'  => 'ä',  'Ã¶'  => 'ö',  'Ã¼'  => 'ü',
-            'Ã©'  => 'é',  'Ã¨'  => 'è',  'Ã'   => 'À',
-        ];
+/**
+ * Reverse the classic double-encoding (UTF-8 bytes misread as Latin-1 /
+ * Windows-1252 and re-encoded, producing "Ã¤" for "ä", "â€ž" for "„").
+ *
+ * Only applied when the string carries the telltale lead characters AND the
+ * reversal yields valid UTF-8 — a legitimate "Ã" in the source (e.g.
+ * "Ã propos") reverses to an invalid byte sequence and is left alone. The
+ * reversal is lossless per character and needs no extension: U+0080–U+00FF
+ * map back to the single byte they were mistaken for, the Windows-1252
+ * punctuation block maps back to 0x80–0x9F, and anything else (ASCII, emoji,
+ * already-correct text) keeps its original bytes.
+ */
+function fixDoubleEncodedUtf8(string $text): string {
+    // Lead byte of a 2/3-byte UTF-8 sequence misread as Latin-1/cp1252 (Ã, Â,
+    // â), followed by any non-ASCII char. The reversal-validity check below
+    // is what rejects false positives.
+    if (preg_match('/[ÃÂâ][^\x00-\x7F]/u', $text) !== 1) {
+        return $text;
     }
-    $text = strtr($text, $map);
+
+    // Windows-1252 chars for the 0x80–0x9F byte range, as they appear after a
+    // cp1252 misread of UTF-8 lead/trail bytes.
+    static $cp1252 = [
+        0x20AC => 0x80, 0x201A => 0x82, 0x0192 => 0x83, 0x201E => 0x84, 0x2026 => 0x85,
+        0x2020 => 0x86, 0x2021 => 0x87, 0x02C6 => 0x88, 0x2030 => 0x89, 0x0160 => 0x8A,
+        0x2039 => 0x8B, 0x0152 => 0x8C, 0x017D => 0x8E, 0x2018 => 0x91, 0x2019 => 0x92,
+        0x201C => 0x93, 0x201D => 0x94, 0x2022 => 0x95, 0x2013 => 0x96, 0x2014 => 0x97,
+        0x02DC => 0x98, 0x2122 => 0x99, 0x0161 => 0x9A, 0x203A => 0x9B, 0x0153 => 0x9C,
+        0x017E => 0x9E, 0x0178 => 0x9F,
+    ];
+
+    $reversed = preg_replace_callback(
+        '/[^\x00-\x7F]/u',
+        function (array $m) use ($cp1252): string {
+            $b = unpack('C*', $m[0]);
+            if ($b === false) {
+                return $m[0];
+            }
+            if (count($b) === 2) {
+                $cp = (($b[1] & 0x1F) << 6) | ($b[2] & 0x3F);        // U+0080–U+00FF
+            } elseif (count($b) === 3) {
+                $cp = (($b[1] & 0x0F) << 12) | (($b[2] & 0x3F) << 6) | ($b[3] & 0x3F);
+            } else {
+                return $m[0]; // 4-byte char (emoji etc.): keep the original bytes
+            }
+            if ($cp <= 0xFF) {
+                return chr($cp);
+            }
+            return isset($cp1252[$cp]) ? chr($cp1252[$cp]) : $m[0];
+        },
+        $text
+    );
+
+    if ($reversed === null || preg_match('//u', $reversed) !== 1) {
+        return $text;
+    }
+    return $reversed;
+}
+
+function cleanText(string $text): string {
+    $text = fixDoubleEncodedUtf8($text);
 
     // ENT_SUBSTITUTE: without it htmlspecialchars() returns '' for a string
     // that is not valid UTF-8, silently deleting the value instead of
@@ -271,34 +362,107 @@ function cleanHref(string $href): string {
     return urldecode($href);
 }
 
-function processParagraph(DOMXPath $xpath, DOMNode $p): string {
-    $result = '';
-    $hasContent = false;
+/**
+ * Turn a raw href from the CMS into a safe absolute URL for the feed:
+ * de-obfuscate, absolutize relative paths against the site root, and allow
+ * only http/https/mailto. Anything else (javascript:, in-page fragments)
+ * yields '' and the caller renders the link text without a link.
+ */
+function sanitizeArticleHref(string $href): string {
+    $href = stripInvalidXmlChars(trim(cleanHref($href)));
+    if ($href === '') {
+        return '';
+    }
+    if (preg_match('#^([a-z][a-z0-9+.-]*):#i', $href, $m) === 1) {
+        return in_array(strtolower($m[1]), ['http', 'https', 'mailto'], true) ? $href : '';
+    }
+    if (str_starts_with($href, '//')) {
+        return 'https:' . $href;
+    }
+    if (str_starts_with($href, '#')) {
+        return ''; // in-page fragment: meaningless inside a feed entry
+    }
+    return BASE_URL . '/' . ltrim($href, '/');
+}
 
-    // Extract ALL text nodes and links within this paragraph (recursively)
-    $nodes = $xpath->query('.//text()[normalize-space()] | .//a', $p);
-    foreach ($nodes as $node) {
-        if ($node->nodeType === XML_TEXT_NODE) {
-            $text = trim($node->nodeValue);
+/** Render an <img> as a self-closed XHTML tag, or '' when it has no usable src. */
+function renderImg(DOMElement $img): string {
+    $src = $img->getAttribute('src');
+    if ($src === '') {
+        $src = $img->getAttribute('data-src'); // lazy-loaded images
+    }
+    $src = sanitizeArticleHref($src);
+    if ($src === '') {
+        return '';
+    }
+    return sprintf(
+        '<img src="%s" alt="%s"/>',
+        htmlspecialchars($src, ENT_XML1 | ENT_SUBSTITUTE, 'UTF-8'),
+        cleanText(trim($img->getAttribute('alt')))
+    );
+}
+
+/**
+ * Render the inline content of a block node (paragraph, list item) as an
+ * XHTML fragment. The child nodes are walked exactly once, so text inside a
+ * link or formatting element is never emitted twice — the old XPath union
+ * `.//text() | .//a` matched link text in both branches and duplicated it.
+ * Only a small allowlist of inline tags is kept; any other element
+ * contributes its text content.
+ */
+function renderInline(DOMNode $node): string {
+    $result = '';
+    foreach ($node->childNodes as $child) {
+        if ($child->nodeType === XML_TEXT_NODE) {
+            $collapsed = preg_replace('/\s+/u', ' ', $child->nodeValue);
+            $text = trim(is_string($collapsed) ? $collapsed : $child->nodeValue);
             if ($text !== '') {
                 $result .= cleanText($text) . ' ';
-                $hasContent = true;
             }
-        } elseif ($node->nodeName === 'a') {
-            $href = $node->getAttribute('href');
-            $text = trim($node->nodeValue);
+            continue;
+        }
+        if ($child->nodeType !== XML_ELEMENT_NODE) {
+            continue;
+        }
+        $tag = strtolower($child->nodeName);
+        if ($tag === 'a') {
+            $href = sanitizeArticleHref($child->getAttribute('href'));
+            $collapsed = preg_replace('/\s+/u', ' ', $child->nodeValue);
+            $text = trim(is_string($collapsed) ? $collapsed : $child->nodeValue);
             if ($text !== '') {
-                $result .= sprintf(
-                    '<a href="%s">%s</a> ',
-                    htmlspecialchars(cleanHref($href), ENT_XML1 | ENT_SUBSTITUTE),
-                    cleanText($text)
-                );
-                $hasContent = true;
+                $label = cleanText($text);
+                // An unsafe or unusable href (javascript:, in-page fragment)
+                // degrades to plain text instead of a dangerous/broken link.
+                $result .= $href !== ''
+                    ? sprintf('<a href="%s">%s</a> ', htmlspecialchars($href, ENT_XML1 | ENT_SUBSTITUTE, 'UTF-8'), $label)
+                    : $label . ' ';
+            }
+        } elseif ($tag === 'img') {
+            $img = renderImg($child);
+            if ($img !== '') {
+                $result .= $img . ' ';
+            }
+        } elseif (in_array($tag, ['strong', 'b', 'em', 'i'], true)) {
+            $inner = trim(renderInline($child));
+            if ($inner !== '') {
+                $result .= "<$tag>$inner</$tag> ";
+            }
+        } elseif ($tag === 'br') {
+            $result .= '<br/>';
+        } else {
+            // Unknown inline element (span, sub, ...): keep its content.
+            $inner = trim(renderInline($child));
+            if ($inner !== '') {
+                $result .= $inner . ' ';
             }
         }
     }
+    return $result;
+}
 
-    return $hasContent ? "<p>" . trim($result) . "</p>" : '';
+function processParagraph(DOMNode $p): string {
+    $result = trim(renderInline($p));
+    return $result !== '' ? "<p>$result</p>" : '';
 }
 
 /**
@@ -368,33 +532,50 @@ function fetchGraphQL(array $config, bool $noCache): array {
 
     $response = curl_exec($ch);
     $error = curl_error($ch);
+    $code = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
     curl_close($ch);
 
-    if ($error) {
+    // A non-2xx (rate limit, WAF, maintenance page) must not be mistaken for
+    // a valid answer — treat it like a transport failure.
+    if ($error === '' && ($code < 200 || $code >= 300)) {
+        $error = sprintf('HTTP %d', $code);
+    }
+
+    if ($error !== '') {
         // Fall back to a stale cache entry (if any) rather than failing outright
         $stale = cacheGet($key, PHP_INT_MAX);
-        logEvent('WARN', 'graphql: cURL error: ' . $error . ($stale !== null ? ' (served stale search results)' : ''));
+        logEvent('WARN', 'graphql: request failed: ' . $error . ($stale !== null ? ' (served stale search results)' : ''));
         if ($stale !== null) {
             return $stale;
         }
-        throw new RuntimeException('cURL error: ' . $error);
+        throw new RuntimeException('GraphQL request failed: ' . $error);
     }
 
     $data = json_decode($response, true);
-    if (!$data) {
+    if (!is_array($data)) {
         $stale = cacheGet($key, PHP_INT_MAX);
-        logEvent('WARN', 'graphql: response is not valid JSON' . ($stale !== null ? ' (served stale search results)' : ''));
+        logEvent('WARN', sprintf('graphql: response is not valid JSON (HTTP %d)', $code) . ($stale !== null ? ' (served stale search results)' : ''));
         if ($stale !== null) {
             return $stale;
         }
-        throw new RuntimeException('JSON parse error');
+        throw new RuntimeException(sprintf('JSON parse error (HTTP %d)', $code));
     }
 
     if (!empty($data['errors'])) {
         logEvent('WARN', 'graphql: ' . json_encode($data['errors']));
     }
 
-    $results = $data['data']['search']['results'] ?? [];
+    $results = $data['data']['search']['results'] ?? null;
+    if ($results === null && !empty($data['errors'])) {
+        // Errors with no data at all are indistinguishable from a failed
+        // request — same stale fallback, distinct log line.
+        $stale = cacheGet($key, PHP_INT_MAX);
+        logEvent('WARN', 'graphql: errors without data: ' . json_encode($data['errors']) . ($stale !== null ? ' (served stale search results)' : ''));
+        if ($stale !== null) {
+            return $stale;
+        }
+        throw new RuntimeException('GraphQL returned errors without data');
+    }
     if (!is_array($results)) {
         $results = [];
     }
@@ -481,6 +662,11 @@ function toUtf8(string $html): string {
 
 /**
  * Extract article body HTML from a fetched HTML document.
+ *
+ * The body container is located first and everything is then read from it in
+ * document order, so paragraphs, list items, headings and images keep their
+ * original sequence — and a page that nests the body div inside an
+ * SP-Content article no longer yields every paragraph twice.
  */
 function extractArticleContent(string $html): string {
     $html = toUtf8($html);
@@ -492,30 +678,64 @@ function extractArticleContent(string $html): string {
     @$dom->loadHTML('<?xml encoding="UTF-8">' . $html, LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD);
     $xpath = new DOMXPath($dom);
 
+    $container = $xpath->query(
+        '//div[contains(@class, "SP-Content__body")] | //article[contains(@class, "SP-Content")]'
+    )->item(0);
+    if ($container === null) {
+        return '';
+    }
+
     $content = '';
 
-    $paragraphs = $xpath->query('//div[contains(@class, "SP-Content__body")]//p | //article[contains(@class, "SP-Content")]//p');
-    foreach ($paragraphs as $p) {
-        // Skip paragraphs that only contain dates (e.g., "21. Januar 2026")
-        $text = trim($p->nodeValue);
-        if (preg_match('/^\d{1,2}\.\s\w+\s\d{4}$/u', $text)) {
-            continue;
+    // One query in document order. p/li/img nested inside another matched
+    // block are excluded so nothing is emitted twice — an img inside a p or
+    // li is handled by renderInline() as part of that block instead.
+    $nodes = $xpath->query(
+        './/p[not(ancestor::p or ancestor::li)]'
+        . ' | .//li[not(ancestor::li)]'
+        . ' | .//h2 | .//h3'
+        . ' | .//img[not(ancestor::p or ancestor::li)]',
+        $container
+    );
+    foreach ($nodes as $node) {
+        switch ($node->nodeName) {
+            case 'p':
+                // Skip paragraphs that only contain dates (e.g. "21. Januar 2026")
+                $text = trim($node->nodeValue);
+                if (preg_match('/^\d{1,2}\.\s?\w+\s\d{4}$/u', $text) === 1
+                    || preg_match('/^\d{1,2}\.\d{1,2}\.\d{4}$/', $text) === 1) {
+                    continue 2;
+                }
+                $content .= processParagraph($node);
+                break;
+            case 'li':
+                $content .= processParagraph($node);
+                break;
+            case 'h2':
+            case 'h3':
+                $collapsed = preg_replace('/\s+/u', ' ', $node->nodeValue);
+                $text = trim(is_string($collapsed) ? $collapsed : $node->nodeValue);
+                if ($text !== '') {
+                    $tag = $node->nodeName;
+                    $content .= "<$tag>" . cleanText($text) . "</$tag>";
+                }
+                break;
+            case 'img':
+                $content .= renderImg($node);
+                break;
         }
-        $content .= processParagraph($xpath, $p);
     }
 
     $linkItems = $xpath->query('//div[contains(@class, "SP-LinkList__item")]');
     foreach ($linkItems as $item) {
         $link = $item->getElementsByTagName('a')->item(0);
         if ($link) {
-            $href = cleanHref($link->getAttribute('href'));
+            $href = sanitizeArticleHref($link->getAttribute('href'));
             $textNode = $xpath->query('.//span[contains(@class, "SP-Link__text")]', $item)->item(0);
-            $text = $textNode ? trim($textNode->nodeValue) : 'Link';
-            $content .= sprintf(
-                '<p><a href="%s">%s</a></p>',
-                htmlspecialchars($href, ENT_XML1 | ENT_SUBSTITUTE),
-                cleanText($text)
-            );
+            $text = cleanText($textNode ? trim($textNode->nodeValue) : 'Link');
+            $content .= $href !== ''
+                ? sprintf('<p><a href="%s">%s</a></p>', htmlspecialchars($href, ENT_XML1 | ENT_SUBSTITUTE, 'UTF-8'), $text)
+                : '<p>' . $text . '</p>';
         }
     }
 
@@ -709,6 +929,28 @@ function fetchArticlesContent(array $urls, bool $noCache): array {
     return $results;
 }
 
+/**
+ * Resolve a teaser's link to an absolute article URL, or null when the
+ * teaser carries no usable link. Shared by the URL collection in main and by
+ * toAtom(), so the URL that gets fetched and the URL emitted as <id>/<link>
+ * can never diverge. Relative paths are resolved against the site root
+ * (which also fixes links without a leading slash, previously concatenated
+ * as "https://www.duisburg.defoo"); non-http(s) schemes are rejected.
+ */
+function teaserUrl(array $teaser): ?string {
+    $raw = $teaser['link']['url'] ?? null;
+    if (!is_string($raw) || $raw === '') {
+        return null;
+    }
+    if (preg_match('#^([a-z][a-z0-9+.-]*):#i', $raw, $m) === 1) {
+        return in_array(strtolower($m[1]), ['http', 'https'], true) ? $raw : null;
+    }
+    if (str_starts_with($raw, '//')) {
+        return 'https:' . $raw;
+    }
+    return BASE_URL . '/' . ltrim($raw, '/');
+}
+
 function toAtom(string $category, array $results, array $articleContentByUrl): string {
     $nowTs = time();
     $now = date('c', $nowTs);
@@ -721,11 +963,7 @@ function toAtom(string $category, array $results, array $articleContentByUrl): s
         $t = $r['teaser'] ?? null;
         if (!$t || empty($t['headline'])) continue;
 
-        $url = isset($t['link']['url'])
-            ? (str_starts_with($t['link']['url'], 'http')
-                ? $t['link']['url']
-                : BASE_URL . $t['link']['url'])
-            : $feedUrl;
+        $url = teaserUrl($t) ?? $feedUrl;
 
         // strtotime() returns false for a date it cannot parse, and feeding
         // that to date() dated the entry 1970 — readers sort that to the
@@ -750,6 +988,7 @@ function toAtom(string $category, array $results, array $articleContentByUrl): s
             . "    <id>{$urlXml}</id>\n"
             . "    <title>{$title}</title>\n"
             . "    <link href=\"{$urlXml}\"/>\n"
+            . "    <published>{$date}</published>\n"
             . "    <updated>{$date}</updated>\n"
             . "    <content type=\"xhtml\"><div xmlns=\"http://www.w3.org/1999/xhtml\">{$summary}</div></content>\n"
             . "  </entry>\n";
@@ -785,7 +1024,24 @@ function sendFeed(string $atom, int $mtime): void {
 
     $notModified = false;
     if ($ifNoneMatch !== '') {
-        $notModified = $ifNoneMatch === $etag;
+        // RFC 9110 §13.1.2: the header may hold a comma-separated list, each
+        // entry optionally weak (W/"..."), and "*" matches any current
+        // representation. A strict === against the strong etag alone made
+        // weak validators re-download the whole feed on every cycle.
+        if (trim($ifNoneMatch) === '*') {
+            $notModified = true;
+        } else {
+            foreach (explode(',', $ifNoneMatch) as $candidate) {
+                $candidate = trim($candidate);
+                if (str_starts_with($candidate, 'W/')) {
+                    $candidate = substr($candidate, 2);
+                }
+                if ($candidate === $etag) {
+                    $notModified = true;
+                    break;
+                }
+            }
+        }
     } elseif ($ifModifiedSince !== '') {
         $since = strtotime($ifModifiedSince);
         $notModified = $since !== false && $mtime <= $since;
@@ -842,20 +1098,62 @@ if (!isset(CATEGORY_CONFIG[$category])) {
     exit;
 }
 
-try {
-    $feedKey = cacheKey('feed', $category);
+$feedKey = cacheKey('feed', $category);
 
-    // Fast path: the whole assembled feed is already cached and fresh —
-    // skip the GraphQL call, every article fetch, and XML assembly.
-    if (!$noCache) {
-        $feedCached = cacheGetWithAge($feedKey, CACHE_TTL_FEED);
-        if ($feedCached !== null) {
+// Fast path: the whole assembled feed is already cached and fresh —
+// skip the GraphQL call, every article fetch, and XML assembly.
+if (!$noCache) {
+    $feedCached = cacheGetWithAge($feedKey, CACHE_TTL_FEED);
+    if ($feedCached !== null) {
+        ob_end_clean();
+        sendFeed($feedCached['value']['atom'], $feedCached['mtime']);
+        exit;
+    }
+}
+
+// Serialize rebuilds per category (see "Rebuild locking" above). The first
+// request to miss the feed cache takes the lock and rebuilds; concurrent
+// requests for the same category serve the cached feed — even an expired one
+// — instead of duplicating the whole fetch phase. no-cache=1 is a debugging
+// request and rebuilds without locking.
+$lock = false;
+if (!$noCache) {
+    $lock = acquireRebuildLock($category, true);
+    if ($lock === null) {
+        // Another process is rebuilding this category right now.
+        $held = cacheGetWithAge($feedKey, PHP_INT_MAX);
+        if ($held !== null && isset($held['value']['atom'])) {
+            logEvent('INFO', sprintf(
+                'rebuild of category=%s already in progress, served cached feed (%d minutes old)',
+                $category,
+                (int) ((time() - $held['mtime']) / 60)
+            ));
             ob_end_clean();
-            sendFeed($feedCached['value']['atom'], $feedCached['mtime']);
+            sendFeed($held['value']['atom'], $held['mtime']);
+            exit;
+        }
+        // Cold start: no cached feed at all. Wait (bounded) for the in-flight
+        // rebuild to publish one, then serve it. false means the lock file
+        // could not be opened — proceed without locking rather than failing.
+        $waitUntil = microtime(true) + ARTICLE_FETCH_BUDGET + 20;
+        while ($lock === null && microtime(true) < $waitUntil) {
+            usleep(500000);
+            $fresh = cacheGetWithAge($feedKey, CACHE_TTL_FEED);
+            if ($fresh !== null) {
+                ob_end_clean();
+                sendFeed($fresh['value']['atom'], $fresh['mtime']);
+                exit;
+            }
+            $lock = acquireRebuildLock($category, true);
+        }
+        if ($lock === null) {
+            sendPlainTextError(503, 'Feed is being rebuilt right now and no cached copy exists yet; retry in a minute.');
             exit;
         }
     }
+}
 
+try {
     $results = fetchGraphQL(CATEGORY_CONFIG[$category], $noCache);
 
     // Collect article URLs up front so they can all be fetched concurrently
@@ -863,13 +1161,9 @@ try {
     $urls = [];
     foreach ($results as $r) {
         $t = $r['teaser'] ?? null;
-        if (!$t || empty($t['headline'])) continue;
-        $url = isset($t['link']['url'])
-            ? (str_starts_with($t['link']['url'], 'http')
-                ? $t['link']['url']
-                : BASE_URL . $t['link']['url'])
-            : null;
-        if ($url) {
+        if (!is_array($t) || empty($t['headline'])) continue;
+        $url = teaserUrl($t);
+        if ($url !== null) {
             $urls[] = $url;
         }
     }
@@ -936,6 +1230,10 @@ try {
         $e->getMessage()
     ));
 
+    // finally does not run on exit, so release explicitly on the exit path
+    // below (the kernel would release the lock at request shutdown anyway).
+    releaseRebuildLock($lock);
+
     // A failed rebuild says nothing about the feed already on disk. Serve that
     // instead of a 500: an expired feed is still a feed, and the alternative
     // shows readers an error where content used to be. `no-cache=1` is a
@@ -953,4 +1251,6 @@ try {
     }
 
     sendPlainTextError(500, 'Error: ' . $e->getMessage());
+} finally {
+    releaseRebuildLock($lock);
 }
