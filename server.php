@@ -409,6 +409,21 @@ function extractArticleContent(string $html): string {
 }
 
 /**
+ * Detect the CMS error page.
+ *
+ * A missing page is not served as a bare 404 body: the CMS answers with
+ * HTTP 404 *and* its complete layout, including a real SP-Content__body
+ * holding "SERVER FEHLER 404" and a paragraph of error text. Left alone,
+ * that paragraph is extracted as if it were the article body. The status
+ * is the reliable signal; the marker catches the same page should it ever
+ * come back with HTTP 200.
+ */
+function isCmsErrorPage(string $html): bool {
+    return str_contains($html, 'SERVER FEHLER')
+        || str_contains($html, 'Die angeforderte Datei oder das angeforderte Verzeichnis wurde nicht gefunden');
+}
+
+/**
  * Fetch article bodies for multiple URLs concurrently using curl_multi.
  * Returns [url => content]. Cache hits are resolved without any network
  * call; only cache misses go out over the wire, and they all fetch in
@@ -472,15 +487,22 @@ function fetchArticlesContent(array $urls, bool $noCache): array {
         $code = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
         $error = $transportErrors[spl_object_id($ch)] ?? curl_error($ch);
 
-        if ($error !== '' || empty($html)) {
+        // Everything that must not be treated as an article body, in the
+        // order the evidence becomes available.
+        $reason = '';
+        if ($error !== '') {
+            $reason = $error;
+        } elseif (empty($html)) {
+            $reason = sprintf('empty response (HTTP %d)', $code);
+        } elseif ($code >= 400 || isCmsErrorPage($html)) {
+            $reason = sprintf('CMS error page (HTTP %d)', $code);
+        }
+
+        if ($reason !== '') {
             // Fall back to a stale cache entry (if any); otherwise leave
             // this article out so the caller can fall back to the teaser text.
             $stale = cacheGet($key, PHP_INT_MAX);
-            logEvent('WARN', sprintf(
-                'article fetch failed for %s: %s',
-                $url,
-                $error !== '' ? $error : sprintf('empty response (HTTP %d)', $code)
-            ));
+            logEvent('WARN', sprintf('article unavailable for %s: %s', $url, $reason));
             $results[$url] = $stale['content'] ?? '';
         } else {
             try {

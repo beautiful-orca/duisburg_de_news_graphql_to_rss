@@ -120,11 +120,13 @@ One line per rebuild gives a health check at a glance:
 [2026-12-03T08:29:21+00:00] INFO feed rebuilt: category=stadtentwicklung entries=8 urls=8 bodies=8
 ```
 
-Warnings name the URL and the reason — `article fetch failed` (transport, with
-the curl message) or `no article body extracted` (with HTTP status and byte size,
-the signal that the source markup changed). The log rotates itself at 1 MiB per
-file and keeps three rotations (`adapter.log.1` … `adapter.log.3`); the oldest is
-dropped. Tune with `LOG_MAX_BYTES` / `LOG_KEEP`.
+Warnings name the URL and the reason — `article unavailable` with a transport
+error, `CMS error page (HTTP 404)` when the article is gone (the CMS renders 404s
+as full pages, whose error text would otherwise become the article body), or
+`no article body extracted` (with HTTP status and byte size, the signal that the
+source markup changed). The log rotates itself at 1 MiB per file and keeps three
+rotations (`adapter.log.1` … `adapter.log.3`); the oldest is dropped. Tune with
+`LOG_MAX_BYTES` / `LOG_KEEP`.
 
 ---
 
