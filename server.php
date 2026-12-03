@@ -2,6 +2,7 @@
 // Duisburg Pressemeldungen Kategorien - RSS Feed Adapter
 // Usage: GET /server.php?category=stadtentwicklung
 // Optional: ?no-cache=1 to bypass all caches for this request
+// Optional: ?max-entries=N to limit the feed to N entries (default 25, max 100)
 
 const BASE_URL = 'https://www.duisburg.de';
 const GRAPHQL_URL = BASE_URL . '/api/graphql/';
@@ -54,9 +55,9 @@ const GQL_QUERY = 'query Search($searchInput: SearchInput!) {
 // ---- Caching ----
 // File-based cache in the system temp dir (works regardless of web-root
 // write permissions). Three tiers:
-//   - FEED:    the fully-assembled Atom XML for a category. A hit here
-//              skips the GraphQL call, every article fetch, and XML
-//              assembly entirely — this is the fast path.
+//   - FEED:    the fully-assembled Atom XML for a category and entry limit.
+//              A hit here skips the GraphQL call, every article fetch, and
+//              XML assembly entirely — this is the fast path.
 //   - SEARCH:  the raw GraphQL search results (used to rebuild the feed
 //              when the feed cache is stale but articles might still be
 //              cached individually).
@@ -77,7 +78,16 @@ const CACHE_TTL_ARTICLE = 86400;  // 24 hours
 const ARTICLE_FETCH_CONCURRENCY = 8;
 const ARTICLE_FETCH_BUDGET      = 45; // seconds for the whole article phase
 
+// ---- Entry limit ----
+// Optional ?max-entries=N controls how many entries the feed carries
+// (default 25). It is clamped to MAX_ENTRIES_LIMIT because every entry
+// triggers detail-page fetches: an unbounded value would mean an unbounded
+// fetch batch and minutes of runtime on a single request.
+const DEFAULT_ENTRIES_LIMIT = 25;
+const MAX_ENTRIES_LIMIT     = 100;
+
 $noCache = isset($_GET['no-cache']) && $_GET['no-cache'] == '1';
+$maxEntries = parseMaxEntries($_GET['max-entries'] ?? null);
 
 function ensureCacheDir(): void {
     if (!is_dir(CACHE_DIR)) {
@@ -352,14 +362,21 @@ function cleanText(string $text): string {
 }
 
 function cleanHref(string $href): string {
-    // The obfuscated marks are percent-encoded in the page markup, so they
-    // have to be mapped before urldecode() turns them into plain UTF-8 bytes —
-    // afterwards those keys can never match.
-    $href = strtr($href, [
-        '%E2%9A%B9' => '@',
-        '%E2%97%A6' => '.',
+    // The CMS obfuscates email addresses in the markup by replacing @ and .
+    // with look-alike glyphs (U+26B9, U+25E6). In the raw HTML those glyphs
+    // are percent-encoded; the DOM may also hand them over already decoded,
+    // so both forms are mapped.
+    //
+    // There is deliberately no blanket urldecode(): getAttribute() has
+    // already entity-decoded the value, and decoding percent sequences a
+    // second time corrupts URLs that legitimately contain %2F, %23, %3F or
+    // %C3%A4 (path segments, fragments, umlauts in file names). Only the
+    // known obfuscation marks are translated; everything else stays exactly
+    // as the server sent it, which is the correct form for a URL.
+    return strtr($href, [
+        '%E2%9A%B9' => '@', "\u{26B9}" => '@',
+        '%E2%97%A6' => '.', "\u{25E6}" => '.',
     ]);
-    return urldecode($href);
 }
 
 /**
@@ -490,7 +507,30 @@ function newCurlHandle(string $url, array $extraOpts = []) {
     return $ch;
 }
 
-function fetchGraphQL(array $config, bool $noCache): array {
+/**
+ * Whether a failed request is worth one retry: transport errors (HTTP code 0
+ * — the request never got a response), WAF/rate-limit answers (403, 429) and
+ * server errors. The WAF in front of the API intermittently answers perfectly
+ * valid requests with a 403 block page, so those count as transient here.
+ * Other 4xx are permanent for this request and fail immediately.
+ */
+function isTransientFailure(int $code): bool {
+    return $code === 0 || $code === 403 || $code === 429 || $code >= 500;
+}
+
+/**
+ * Parse the optional ?max-entries= parameter. Anything that is not a plain
+ * non-negative integer falls back to the default; numeric values are clamped
+ * to [1, MAX_ENTRIES_LIMIT].
+ */
+function parseMaxEntries($raw): int {
+    if (!is_string($raw) || preg_match('/^\d+$/', trim($raw)) !== 1) {
+        return DEFAULT_ENTRIES_LIMIT;
+    }
+    return max(1, min(MAX_ENTRIES_LIMIT, (int) $raw));
+}
+
+function fetchGraphQL(array $config, bool $noCache, int $limit): array {
     $payload = json_encode([
         'operationName' => 'Search',
         'query'         => GQL_QUERY,
@@ -502,7 +542,7 @@ function fetchGraphQL(array $config, bool $noCache): array {
                     ['categories' => $config['categories']],
                     ['relativeDateRange' => ['from' => '-P365D']],
                 ],
-                'limit'     => 25,
+                'limit'     => $limit,
                 'offset'    => 0,
                 'sort'      => [['date' => 'DESC']],
                 'spellcheck'=> false,
@@ -520,25 +560,39 @@ function fetchGraphQL(array $config, bool $noCache): array {
         }
     }
 
-    $ch = newCurlHandle(GRAPHQL_URL, [
-        CURLOPT_POST       => true,
-        CURLOPT_POSTFIELDS => $payload,
-        CURLOPT_HTTPHEADER => [
-            'Content-Type: application/json',
-            'Referer: ' . BASE_URL,
-            'User-Agent: Mozilla/5.0 (compatible; FreshRSS-Adapter/1.0)',
-        ],
-    ]);
+    // One retry on transient failures before falling back to stale cache or
+    // failing: a single blip (transport error, WAF block page, 5xx) should
+    // not cost a whole rebuild. Non-transient statuses fail immediately.
+    $response = false;
+    $error = '';
+    $code = 0;
+    for ($attempt = 1; $attempt <= 2; $attempt++) {
+        $ch = newCurlHandle(GRAPHQL_URL, [
+            CURLOPT_POST       => true,
+            CURLOPT_POSTFIELDS => $payload,
+            CURLOPT_HTTPHEADER => [
+                'Content-Type: application/json',
+                'Referer: ' . BASE_URL,
+                'User-Agent: Mozilla/5.0 (compatible; FreshRSS-Adapter/1.0)',
+            ],
+        ]);
 
-    $response = curl_exec($ch);
-    $error = curl_error($ch);
-    $code = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-    curl_close($ch);
+        $response = curl_exec($ch);
+        $error = curl_error($ch);
+        $code = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        curl_close($ch);
 
-    // A non-2xx (rate limit, WAF, maintenance page) must not be mistaken for
-    // a valid answer — treat it like a transport failure.
-    if ($error === '' && ($code < 200 || $code >= 300)) {
-        $error = sprintf('HTTP %d', $code);
+        // A non-2xx (rate limit, WAF, maintenance page) must not be mistaken
+        // for a valid answer — treat it like a transport failure.
+        if ($error === '' && ($code < 200 || $code >= 300)) {
+            $error = sprintf('HTTP %d', $code);
+        }
+
+        if ($error === '' || $attempt === 2 || !isTransientFailure($code)) {
+            break;
+        }
+        logEvent('WARN', sprintf('graphql: transient failure (%s), retrying once', $error));
+        usleep(300000);
     }
 
     if ($error !== '') {
@@ -601,7 +655,7 @@ function convertToUtf8(string $html, string $charset): ?string {
     try {
         if (function_exists('mb_convert_encoding')) {
             $converted = @mb_convert_encoding($html, 'UTF-8', $charset);
-        } else {
+        } elseif (function_exists('iconv')) {
             $converted = @iconv($charset, 'UTF-8//TRANSLIT', $html);
             if ($converted === false) {
                 // Windows-1252 leaves 0x81/0x8D/0x8F/0x90/0x9D undefined, which
@@ -609,6 +663,10 @@ function convertToUtf8(string $html, string $charset): ?string {
                 // beats handing invalid UTF-8 to the XML assembly.
                 $converted = @iconv($charset, 'UTF-8//IGNORE', $html);
             }
+        } else {
+            // Neither mbstring nor iconv is loaded: no converter, let the
+            // caller fall back instead of fataling on an undefined function.
+            return null;
         }
     } catch (Throwable $e) {
         // mbstring throws on an unknown encoding name, which the remote
@@ -661,6 +719,16 @@ function toUtf8(string $html): string {
 }
 
 /**
+ * XPath predicate that matches a class attribute by whitespace-separated
+ * token, not substring: contains(@class, "SP-Content") would also match
+ * "SP-Content__header" or a BEM modifier like "SP-Content__body--wide",
+ * which the CMS does emit. This requires the exact token to be present.
+ */
+function hasClass(string $class): string {
+    return "contains(concat(' ', normalize-space(@class), ' '), ' " . $class . " ')";
+}
+
+/**
  * Extract article body HTML from a fetched HTML document.
  *
  * The body container is located first and everything is then read from it in
@@ -679,7 +747,7 @@ function extractArticleContent(string $html): string {
     $xpath = new DOMXPath($dom);
 
     $container = $xpath->query(
-        '//div[contains(@class, "SP-Content__body")] | //article[contains(@class, "SP-Content")]'
+        '//div[' . hasClass('SP-Content__body') . '] | //article[' . hasClass('SP-Content') . ']'
     )->item(0);
     if ($container === null) {
         return '';
@@ -726,12 +794,12 @@ function extractArticleContent(string $html): string {
         }
     }
 
-    $linkItems = $xpath->query('//div[contains(@class, "SP-LinkList__item")]');
+    $linkItems = $xpath->query('//div[' . hasClass('SP-LinkList__item') . ']');
     foreach ($linkItems as $item) {
         $link = $item->getElementsByTagName('a')->item(0);
         if ($link) {
             $href = sanitizeArticleHref($link->getAttribute('href'));
-            $textNode = $xpath->query('.//span[contains(@class, "SP-Link__text")]', $item)->item(0);
+            $textNode = $xpath->query('.//span[' . hasClass('SP-Link__text') . ']', $item)->item(0);
             $text = cleanText($textNode ? trim($textNode->nodeValue) : 'Link');
             $content .= $href !== ''
                 ? sprintf('<p><a href="%s">%s</a></p>', htmlspecialchars($href, ENT_XML1 | ENT_SUBSTITUTE, 'UTF-8'), $text)
@@ -955,7 +1023,8 @@ function toAtom(string $category, array $results, array $articleContentByUrl): s
     $nowTs = time();
     $now = date('c', $nowTs);
     $feedUrl = BASE_URL . '/news/news-kategorieseiten/' . $category;
-    $label = ucfirst($category);
+    // Human-readable feed title from the slug: bezirk_hamborn -> "Bezirk Hamborn".
+    $label = ucwords(str_replace('_', ' ', $category));
     $feedUrlXml = htmlspecialchars($feedUrl, ENT_XML1 | ENT_SUBSTITUTE);
 
     $entries = '';
@@ -1057,6 +1126,14 @@ function sendFeed(string $atom, int $mtime): void {
 
 // --- Main ---
 
+// A test harness defines ADAPTER_INCLUDE_ONLY before including this file to
+// get the functions and constants without running the request handling below.
+// The web server (php -S with this file as router, or mod_php) never defines
+// it, so production behavior is unchanged.
+if (defined('ADAPTER_INCLUDE_ONLY')) {
+    return;
+}
+
 // Never let raw PHP errors/warnings leak into what's supposed to be the XML
 // body — that's what turns into "could not parse document" with an empty
 // or truncated feed in the reader. Buffer output so we can discard anything
@@ -1098,12 +1175,21 @@ if (!isset(CATEGORY_CONFIG[$category])) {
     exit;
 }
 
-$feedKey = cacheKey('feed', $category);
+// The feed cache key includes the entry limit: ?max-entries=5 must never be
+// served the cached 25-entry feed of the same category (and vice versa).
+$feedKey = cacheKey('feed', $category . '|' . $maxEntries);
 
 // Fast path: the whole assembled feed is already cached and fresh —
 // skip the GraphQL call, every article fetch, and XML assembly.
 if (!$noCache) {
     $feedCached = cacheGetWithAge($feedKey, CACHE_TTL_FEED);
+    if ($feedCached !== null && (!isset($feedCached['value']['atom']) || !is_string($feedCached['value']['atom']))) {
+        // The entry is trusted without re-parsing (it was validated at write
+        // time), but a malformed shape must not TypeError into a 500 — treat
+        // it as a miss and rebuild.
+        logEvent('WARN', 'cache: malformed feed entry for category=' . $category . ', rebuilding');
+        $feedCached = null;
+    }
     if ($feedCached !== null) {
         ob_end_clean();
         sendFeed($feedCached['value']['atom'], $feedCached['mtime']);
@@ -1122,7 +1208,7 @@ if (!$noCache) {
     if ($lock === null) {
         // Another process is rebuilding this category right now.
         $held = cacheGetWithAge($feedKey, PHP_INT_MAX);
-        if ($held !== null && isset($held['value']['atom'])) {
+        if ($held !== null && isset($held['value']['atom']) && is_string($held['value']['atom'])) {
             logEvent('INFO', sprintf(
                 'rebuild of category=%s already in progress, served cached feed (%d minutes old)',
                 $category,
@@ -1153,8 +1239,10 @@ if (!$noCache) {
     }
 }
 
+$buildStart = microtime(true);
+
 try {
-    $results = fetchGraphQL(CATEGORY_CONFIG[$category], $noCache);
+    $results = fetchGraphQL(CATEGORY_CONFIG[$category], $noCache, $maxEntries);
 
     // Collect article URLs up front so they can all be fetched concurrently
     // instead of one request at a time inside the loop.
@@ -1209,13 +1297,15 @@ try {
     cacheSet($feedKey, ['atom' => $atom]);
 
     // One line per successful rebuild, so the log also answers "is content
-    // flowing?" without having to inspect the feed body.
+    // flowing?" and how long a rebuild takes without having to inspect the
+    // feed body.
     logEvent('INFO', sprintf(
-        'feed rebuilt: category=%s entries=%d urls=%d bodies=%d',
+        'feed rebuilt: category=%s entries=%d urls=%d bodies=%d in %.1fs',
         $category,
         $entryCount,
         count($urls),
-        count(array_filter($articleContentByUrl))
+        count(array_filter($articleContentByUrl)),
+        microtime(true) - $buildStart
     ));
 
     cacheCleanup(max(CACHE_TTL_FEED, CACHE_TTL_SEARCH, CACHE_TTL_ARTICLE) * 3);
@@ -1239,7 +1329,7 @@ try {
     // shows readers an error where content used to be. `no-cache=1` is a
     // debugging request and still gets the error.
     $stale = $noCache ? null : cacheGetWithAge($feedKey, PHP_INT_MAX);
-    if ($stale !== null && isset($stale['value']['atom'])) {
+    if ($stale !== null && isset($stale['value']['atom']) && is_string($stale['value']['atom'])) {
         logEvent('WARN', sprintf(
             'served expired feed for category=%s (%d minutes old)',
             $category,

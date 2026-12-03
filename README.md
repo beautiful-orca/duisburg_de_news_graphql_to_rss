@@ -12,7 +12,7 @@
 - **Concurrent Fetching**: Uses `curl_multi` to fetch article bodies in parallel, at most 8 at a time (`ARTICLE_FETCH_CONCURRENCY`) and with a hard time budget per rebuild, so one rebuild never opens a connection per hit.
 - **FreshRSS Compatible**: Designed to work seamlessly with [FreshRSS](https://freshrss.org/) or any other RSS reader.
 - **Never Serves an Empty Feed**: An empty search result is not cached and a zero-entry build is treated as a failure — an API hiccup keeps the last good feed in place instead of looking like "no news".
-- **Error Handling**: Graceful fallbacks to stale cache (search results, article bodies and the whole feed), plus HTTP 304 for `If-None-Match` and `If-Modified-Since`.
+- **Error Handling**: Graceful fallbacks to stale cache (search results, article bodies and the whole feed), one retry on transient failures (transport errors, WAF/rate-limit responses, 5xx) before falling back, plus HTTP 304 for `If-None-Match` and `If-Modified-Since`.
 
 ---
 
@@ -44,7 +44,11 @@
   ```
   https://your-domain.com/server.php?category=stadtentwicklung
   ```
-- **Available categories**: `stadtentwicklung`, `stadtverwaltung`, `verkehr`, `umwelt`.
+- **Available categories**: `stadtentwicklung`, `stadtverwaltung`, `verkehr`, `umwelt` (plus all others in `CATEGORY_CONFIG`).
+- **Limit entries** (optional): `?max-entries=10` returns at most 10 entries. Default is 25, the value is clamped to a maximum of 100, because every entry triggers an article fetch:
+  ```
+  https://your-domain.com/server.php?category=stadtentwicklung&max-entries=10
+  ```
 - **Bypass cache** (for debugging):
   ```
   https://your-domain.com/server.php?category=stadtentwicklung&no-cache=1
@@ -94,7 +98,7 @@ const CATEGORY_CONFIG = [
 
 ### Caching
 
-The project uses a **file-based cache** in the system temp directory (`/tmp/duisburg_pressemeldungen_kategorien_cache`).
+The project uses a **file-based cache** in the system temp directory (`/tmp/duisburg_pressemeldungen_kategorien_cache`) by default; set the `ADAPTER_CACHE_DIR` environment variable to override the location (the bundled `compose.yaml` points it at a Docker volume so the cache survives container recreates).
 
 
 | Cache Type | TTL        | Purpose                       |
@@ -122,8 +126,11 @@ something goes wrong.
 One line per rebuild gives a health check at a glance:
 
 ```
-[2026-12-03T08:29:21+00:00] INFO feed rebuilt: category=stadtentwicklung entries=8 urls=8 bodies=8
+[2026-12-03T08:29:21+00:00] INFO feed rebuilt: category=stadtentwicklung entries=8 urls=8 bodies=8 in 2.1s
 ```
+
+A `WARN graphql: transient failure (HTTP 500), retrying once` line means the
+single retry kicked in and the rebuild still succeeded.
 
 Warnings name the URL and the reason — `article unavailable` with a transport
 error, `CMS error page (HTTP 404)` when the article is gone (the CMS renders 404s
@@ -162,7 +169,8 @@ JSON-encodable` mean the cache refused to overwrite a good entry.
 - **GraphQL Endpoint**: `https://www.duisburg.de/api/graphql/`
 - **Base URL**: `https://www.duisburg.de`
 - **Query Parameters**:
-  - `category`: Required. One of the pre-configured categories.
+  - `category`: Optional (defaults to `alle_news`). One of the pre-configured categories.
+  - `max-entries`: Optional. Number of entries in the feed, default 25, clamped to 100 max.
   - `no-cache`: Optional. Set to `1` to bypass all caches.
 
 ---
