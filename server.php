@@ -149,6 +149,54 @@ function cacheCleanup(int $maxAge): void {
     }
 }
 
+// ---- Logging ----
+// Diagnostics go to a file next to the cache, size-rotated so it can run
+// unattended: once the active file reaches LOG_MAX_BYTES it becomes .1, the
+// older rotations shift up, and anything past LOG_KEEP is dropped. Only
+// problems and feed builds are logged — a cache hit writes nothing.
+const LOG_MAX_BYTES = 1048576; // 1 MiB per file
+const LOG_KEEP      = 3;       // rotated files kept, newest first: .1 .. .3
+
+function logFilePath(): string {
+    return CACHE_DIR . '/logs/adapter.log';
+}
+
+function rotateLogFile(): void {
+    $file = logFilePath();
+    clearstatcache(true, $file);
+    if (!is_file($file) || @filesize($file) < LOG_MAX_BYTES) {
+        return;
+    }
+    for ($i = LOG_KEEP - 1; $i >= 1; $i--) {
+        if (is_file($file . '.' . $i)) {
+            @rename($file . '.' . $i, $file . '.' . ($i + 1));
+        }
+    }
+    @rename($file, $file . '.1');
+}
+
+/**
+ * Append one diagnostic line. Best-effort only: logging must never throw,
+ * print, or otherwise disturb the feed response, so every IO call is
+ * suppressed and failures are silently ignored.
+ */
+function logEvent(string $level, string $message): void {
+    $file = logFilePath();
+    $dir = dirname($file);
+    if (!is_dir($dir)) {
+        @mkdir($dir, 0775, true);
+    }
+    rotateLogFile();
+
+    $line = sprintf(
+        "[%s] %s %s\n",
+        date('c'),
+        $level,
+        str_replace(["\r", "\n"], ' ', $message)
+    );
+    @file_put_contents($file, $line, FILE_APPEND | LOCK_EX);
+}
+
 function cleanText(string $text): string {
     // Fix common encoding issues (fallback for UTF-8 misinterpretation)
     static $search = null, $replace = null;
@@ -266,6 +314,7 @@ function fetchGraphQL(array $config, bool $noCache): array {
     if ($error) {
         // Fall back to a stale cache entry (if any) rather than failing outright
         $stale = cacheGet($key, PHP_INT_MAX);
+        logEvent('WARN', 'graphql: cURL error: ' . $error . ($stale !== null ? ' (served stale search results)' : ''));
         if ($stale !== null) {
             return $stale;
         }
@@ -275,10 +324,15 @@ function fetchGraphQL(array $config, bool $noCache): array {
     $data = json_decode($response, true);
     if (!$data) {
         $stale = cacheGet($key, PHP_INT_MAX);
+        logEvent('WARN', 'graphql: response is not valid JSON' . ($stale !== null ? ' (served stale search results)' : ''));
         if ($stale !== null) {
             return $stale;
         }
         throw new RuntimeException('JSON parse error');
+    }
+
+    if (!empty($data['errors'])) {
+        logEvent('WARN', 'graphql: ' . json_encode($data['errors']));
     }
 
     $results = $data['data']['search']['results'] ?? [];
@@ -403,24 +457,55 @@ function fetchArticlesContent(array $urls, bool $noCache): array {
         }
     } while ($running && $status === CURLM_OK);
 
+    // Transport failures are not visible through curl_error() on a multi
+    // handle — they only surface here, keyed by handle.
+    $transportErrors = []; // spl_object_id => message
+    while (($info = curl_multi_info_read($mh)) !== false) {
+        if ($info['result'] !== CURLE_OK) {
+            $transportErrors[spl_object_id($info['handle'])] = curl_strerror($info['result']);
+        }
+    }
+
     foreach ($handles as $url => $ch) {
         $key = $toFetch[$url];
-        $error = curl_error($ch);
         $html = curl_multi_getcontent($ch);
+        $code = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        $error = $transportErrors[spl_object_id($ch)] ?? curl_error($ch);
 
-        if ($error || empty($html)) {
+        if ($error !== '' || empty($html)) {
             // Fall back to a stale cache entry (if any); otherwise leave
             // this article out so the caller can fall back to the teaser text.
             $stale = cacheGet($key, PHP_INT_MAX);
+            logEvent('WARN', sprintf(
+                'article fetch failed for %s: %s',
+                $url,
+                $error !== '' ? $error : sprintf('empty response (HTTP %d)', $code)
+            ));
             $results[$url] = $stale['content'] ?? '';
         } else {
             try {
                 $content = extractArticleContent($html);
                 if ($content !== '') {
                     cacheSet($key, ['content' => $content]);
+                } else {
+                    // Either the page carried no body or the markup we key on
+                    // moved — this is the failure that stays invisible in the
+                    // feed itself, so it gets a line of its own.
+                    logEvent('WARN', sprintf(
+                        'no article body extracted from %s (HTTP %d, %d bytes)',
+                        $url,
+                        $code,
+                        strlen($html)
+                    ));
                 }
                 $results[$url] = $content;
             } catch (Throwable $e) {
+                logEvent('ERROR', sprintf(
+                    'article extraction failed for %s: %s: %s',
+                    $url,
+                    get_class($e),
+                    $e->getMessage()
+                ));
                 $stale = cacheGet($key, PHP_INT_MAX);
                 $results[$url] = $stale['content'] ?? '';
             }
@@ -525,6 +610,7 @@ function sendPlainTextError(int $status, string $message): void {
 register_shutdown_function(function () {
     $error = error_get_last();
     if ($error !== null && in_array($error['type'], [E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR], true)) {
+        logEvent('ERROR', 'fatal: ' . $error['message'] . ' in ' . $error['file'] . ':' . $error['line']);
         sendPlainTextError(500, 'Internal error: ' . $error['message']);
     }
 });
@@ -593,10 +679,27 @@ try {
     }
 
     cacheSet($feedKey, ['atom' => $atom]);
+
+    // One line per successful rebuild, so the log also answers "is content
+    // flowing?" without having to inspect the feed body.
+    logEvent('INFO', sprintf(
+        'feed rebuilt: category=%s entries=%d urls=%d bodies=%d',
+        $category,
+        substr_count($atom, '<entry>'),
+        count($urls),
+        count(array_filter($articleContentByUrl))
+    ));
+
     cacheCleanup(max(CACHE_TTL_FEED, CACHE_TTL_SEARCH, CACHE_TTL_ARTICLE) * 3);
 
     ob_end_clean();
     sendFeed($atom, time());
 } catch (Throwable $e) {
+    logEvent('ERROR', sprintf(
+        'request failed for category=%s: %s: %s',
+        $category,
+        get_class($e),
+        $e->getMessage()
+    ));
     sendPlainTextError(500, 'Error: ' . $e->getMessage());
 }

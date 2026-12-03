@@ -107,6 +107,27 @@ The project uses a **file-based cache** in the system temp directory (`/tmp/duis
 
 ---
 
+### Logging
+
+Problems and feed rebuilds are logged to `logs/adapter.log` inside the cache
+directory (e.g. `/tmp/duisburg_pressemeldungen_kategorien_cache/logs/adapter.log`).
+A cache hit writes nothing, so the file only grows when a feed is rebuilt or
+something goes wrong.
+
+One line per rebuild gives a health check at a glance:
+
+```
+[2026-12-03T08:29:21+00:00] INFO feed rebuilt: category=stadtentwicklung entries=8 urls=8 bodies=8
+```
+
+Warnings name the URL and the reason — `article fetch failed` (transport, with
+the curl message) or `no article body extracted` (with HTTP status and byte size,
+the signal that the source markup changed). The log rotates itself at 1 MiB per
+file and keeps three rotations (`adapter.log.1` … `adapter.log.3`); the oldest is
+dropped. Tune with `LOG_MAX_BYTES` / `LOG_KEEP`.
+
+---
+
 ## 🛠️ How It Works
 
 1. **GraphQL Query**: Fetches articles from the Duisburg API using a predefined query.
